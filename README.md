@@ -67,7 +67,8 @@ Please use GitHub issues.
 
 ### Why should I use Integrity Launcher over other launchers?
 
-This fork adds Offline Mode and developer-oriented features useful for testing Minecraft mods and development.
+I dont think you need Integrity Launcher yet for now,
+There is more Superior launcher like SKLauncher or Modrinth App to do that
 
 ### Will Integrity Launcher be monetized?
 
