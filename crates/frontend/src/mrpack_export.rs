@@ -1,14 +1,35 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context as _, anyhow, bail};
 use flate2::{Compression, write::DeflateEncoder};
+use futures::AsyncReadExt;
+use gpui::http_client::HttpClient;
 use schema::loader::Loader;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
+
+const MODRINTH_VERSION_FILES_URL: &str = "https://api.modrinth.com/v2/version_files";
+const HASH_BATCH_SIZE: usize = 100;
+
+#[derive(Clone, Debug)]
+pub struct ExportProgress {
+    pub amount: f32,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ExportReport {
+    pub path: PathBuf,
+    pub found_on_modrinth: Vec<String>,
+    pub not_found_on_modrinth: Vec<String>,
+    pub lookup_warnings: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExportSelection {
@@ -59,11 +80,51 @@ struct ModrinthIndex {
     #[serde(rename = "versionId")]
     version_id: String,
     name: String,
-    files: Vec<()>,
+    files: Vec<ModrinthIndexFile>,
     dependencies: BTreeMap<String, String>,
 }
 
-pub fn export_instance(
+#[derive(Serialize)]
+struct ModrinthIndexFile {
+    path: String,
+    hashes: ModrinthIndexHashes,
+    downloads: Vec<String>,
+    #[serde(rename = "fileSize")]
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+struct ModrinthIndexHashes {
+    sha1: String,
+}
+
+#[derive(Deserialize)]
+struct ModrinthVersionFromHash {
+    files: Vec<ModrinthFileFromHash>,
+}
+
+#[derive(Deserialize)]
+struct ModrinthFileFromHash {
+    hashes: HashMap<String, String>,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct ModrinthHashRequest<'a> {
+    hashes: &'a [String],
+    algorithm: &'static str,
+}
+
+struct PreparedFile {
+    source: PathBuf,
+    path: String,
+    size: u64,
+    sha1: Option<String>,
+    lookup: bool,
+}
+
+pub async fn export_instance(
+    client: Arc<dyn HttpClient>,
     name: &str,
     minecraft_version: &str,
     loader: Loader,
@@ -71,7 +132,8 @@ pub fn export_instance(
     minecraft_dir: &Path,
     output_path: &Path,
     selection: ExportSelection,
-) -> anyhow::Result<PathBuf> {
+    mut report_progress: impl FnMut(ExportProgress),
+) -> anyhow::Result<ExportReport> {
     if !minecraft_dir.is_dir() {
         bail!("The instance .minecraft folder does not exist: {}", minecraft_dir.display());
     }
@@ -106,12 +168,122 @@ pub fn export_instance(
     let file_name = output_path.file_name().and_then(|name| name.to_str()).unwrap_or("modpack.mrpack");
     let temp_path = output_dir.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
 
+    report_progress(ExportProgress {
+        amount: 0.02,
+        message: "Scanning instance files…".to_owned(),
+    });
+    let mut files = Vec::new();
+    for directory in selection.directories() {
+        let source_dir = minecraft_dir.join(directory);
+        if source_dir.is_dir() {
+            collect_files(&source_dir, Path::new(directory), &mut files)?;
+        }
+    }
+
+    let file_count = files.len();
+    for (index, file) in files.iter_mut().enumerate() {
+        file.lookup = matches!(file.path.split('/').next(), Some("mods" | "resourcepacks" | "shaderpacks"));
+        if file.lookup {
+            file.sha1 = Some(sha1_file(&file.source)?);
+        }
+        if file_count > 0 {
+            report_progress(ExportProgress {
+                amount: 0.05 + (index + 1) as f32 / file_count as f32 * 0.20,
+                message: format!("Preparing files… {}/{}", index + 1, file_count),
+            });
+        }
+    }
+
+    let lookup_files: Vec<_> = files.iter().filter(|file| file.lookup).collect();
+    let lookup_hashes: Vec<String> = lookup_files.iter().filter_map(|file| file.sha1.clone()).collect();
+    let total_batches = lookup_hashes.len().div_ceil(HASH_BATCH_SIZE).max(1);
+    let mut matched_urls = HashMap::new();
+    let mut lookup_warnings = Vec::new();
+    for (batch_index, batch) in lookup_hashes.chunks(HASH_BATCH_SIZE).enumerate() {
+        let body = serde_json::to_vec(&ModrinthHashRequest {
+            hashes: batch,
+            algorithm: "sha1",
+        })?;
+        let response = client.post_json(MODRINTH_VERSION_FILES_URL, body.into()).await;
+        match response {
+            Ok(mut response) if response.status().is_success() => {
+                let mut bytes = Vec::new();
+                match response.body_mut().read_to_end(&mut bytes).await {
+                    Ok(_) => match serde_json::from_slice::<HashMap<String, ModrinthVersionFromHash>>(&bytes) {
+                        Ok(versions) => {
+                            for (hash, version) in versions {
+                                if let Some(file) = version.files.iter().find(|file| {
+                                    file.hashes
+                                        .get("sha1")
+                                        .is_some_and(|file_hash| file_hash.eq_ignore_ascii_case(&hash))
+                                }) {
+                                    matched_urls.insert(hash.to_ascii_lowercase(), file.url.clone());
+                                }
+                            }
+                        },
+                        Err(error) => {
+                            lookup_warnings.push(format!("Unable to parse Modrinth lookup response: {error}"))
+                        },
+                    },
+                    Err(error) => lookup_warnings.push(format!("Unable to read Modrinth lookup response: {error}")),
+                }
+            },
+            Ok(response) => lookup_warnings.push(format!("Modrinth lookup returned HTTP {}", response.status())),
+            Err(error) => lookup_warnings.push(format!("Modrinth lookup failed: {error}")),
+        }
+        report_progress(ExportProgress {
+            amount: 0.25 + (batch_index + 1) as f32 / total_batches as f32 * 0.45,
+            message: format!(
+                "Checking files on Modrinth… {}/{}",
+                ((batch_index + 1) * HASH_BATCH_SIZE).min(lookup_hashes.len()),
+                lookup_hashes.len()
+            ),
+        });
+    }
+
+    let mut report = ExportReport {
+        path: output_path.to_path_buf(),
+        lookup_warnings,
+        ..Default::default()
+    };
+    let mut index_files = Vec::new();
+    let mut matched_file_indices = HashSet::new();
+    for (index, file) in files.iter().enumerate() {
+        let relative = file.path.clone();
+        if let Some(hash) = file.sha1.as_ref()
+            && let Some(url) = matched_urls.get(&hash.to_ascii_lowercase())
+        {
+            index_files.push(ModrinthIndexFile {
+                path: relative,
+                hashes: ModrinthIndexHashes { sha1: hash.clone() },
+                downloads: vec![url.clone()],
+                file_size: file.size,
+            });
+            report.found_on_modrinth.push(file.path.clone());
+            matched_file_indices.insert(index);
+        } else if file.lookup {
+            report.not_found_on_modrinth.push(file.path.clone());
+        }
+    }
+
     let result = write_pack(
         &temp_path,
         name,
         dependencies,
-        minecraft_dir,
-        selection,
+        &files,
+        &matched_file_indices,
+        index_files,
+        |completed, total| {
+            report_progress(ExportProgress {
+                amount: 0.70
+                    + if total == 0 {
+                        0.30
+                    } else {
+                        completed as f32 / total as f32 * 0.30
+                    },
+                message: format!("Compressing pack… {completed}/{total}"),
+            })
+        },
     );
     if let Err(error) = result {
         let _ = fs::remove_file(&temp_path);
@@ -120,7 +292,11 @@ pub fn export_instance(
     fs::rename(&temp_path, output_path)
         .with_context(|| format!("Unable to finalize modpack at {}", output_path.display()))?;
 
-    Ok(output_path.to_path_buf())
+    report_progress(ExportProgress {
+        amount: 1.0,
+        message: "Export complete".to_owned(),
+    });
+    Ok(report)
 }
 
 pub fn default_export_directory() -> PathBuf {
@@ -142,8 +318,10 @@ fn write_pack(
     path: &Path,
     name: &str,
     dependencies: BTreeMap<String, String>,
-    minecraft_dir: &Path,
-    selection: ExportSelection,
+    files: &[PreparedFile],
+    matched_file_indices: &HashSet<usize>,
+    index_files: Vec<ModrinthIndexFile>,
+    mut report_progress: impl FnMut(usize, usize),
 ) -> anyhow::Result<()> {
     let file = File::create(path).with_context(|| format!("Unable to create {}", path.display()))?;
     let mut archive = MrpackZipWriter::new(file);
@@ -152,49 +330,66 @@ fn write_pack(
         game: "minecraft",
         version_id: uuid::Uuid::new_v4().to_string(),
         name: name.to_owned(),
-        files: Vec::new(),
+        files: index_files,
         dependencies,
     };
     let index_json = serde_json::to_vec_pretty(&index).context("Unable to serialize Modrinth index")?;
     archive.add_bytes("modrinth.index.json", &index_json)?;
 
-    for directory in selection.directories() {
-        let source_dir = minecraft_dir.join(directory);
-        if !source_dir.is_dir() {
-            continue;
+    for (index, file) in files.iter().enumerate() {
+        if !matched_file_indices.contains(&index) {
+            let mut source =
+                File::open(&file.source).with_context(|| format!("Unable to open {}", file.source.display()))?;
+            let archive_path = format!("overrides/{}", file.path);
+            let copied = archive.add_file(&archive_path, &mut source)?;
+            if copied != file.size {
+                bail!("File changed while exporting: {}", file.source.display());
+            }
         }
-        add_directory(&mut archive, &source_dir, Path::new("overrides").join(directory))?;
+        report_progress(index + 1, files.len());
     }
 
     archive.finish().context("Unable to finish the Modrinth modpack archive")?;
     Ok(())
 }
 
-fn add_directory(archive: &mut MrpackZipWriter<File>, source_dir: &Path, archive_dir: PathBuf) -> anyhow::Result<()> {
+fn collect_files(source_dir: &Path, relative_dir: &Path, files: &mut Vec<PreparedFile>) -> anyhow::Result<()> {
     for entry in fs::read_dir(source_dir).with_context(|| format!("Unable to read {}", source_dir.display()))? {
         let entry = entry?;
         let source_path = entry.path();
         let file_type = entry.file_type()?;
-        let archive_path = archive_dir.join(entry.file_name());
+        let relative_path = relative_dir.join(entry.file_name());
 
         if file_type.is_symlink() {
             continue;
         }
         if file_type.is_dir() {
-            add_directory(archive, &source_path, archive_path)?;
+            collect_files(&source_path, &relative_path, files)?;
         } else if file_type.is_file() {
-            let mut file = File::open(&source_path)
-                .with_context(|| format!("Unable to open {}", source_path.display()))?;
-            let archive_name = archive_path.to_string_lossy().replace('\\', "/");
-            let copied = archive
-                .add_file(&archive_name, &mut file)
-                .with_context(|| format!("Unable to add {} to the modpack", source_path.display()))?;
-            if copied != entry.metadata()?.len() {
-                bail!("File changed while exporting: {}", source_path.display());
-            }
+            files.push(PreparedFile {
+                source: source_path,
+                path: relative_path.to_string_lossy().replace('\\', "/"),
+                size: entry.metadata()?.len(),
+                sha1: None,
+                lookup: false,
+            });
         }
     }
     Ok(())
+}
+
+fn sha1_file(path: &Path) -> anyhow::Result<String> {
+    let mut file = File::open(path).with_context(|| format!("Unable to open {}", path.display()))?;
+    let mut hasher = Sha1::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 const ZIP_LOCAL_FILE: u32 = 0x0403_4b50;
@@ -218,7 +413,10 @@ struct MrpackZipWriter<W> {
 
 impl<W: Write + Seek> MrpackZipWriter<W> {
     fn new(output: W) -> Self {
-        Self { output, entries: Vec::new() }
+        Self {
+            output,
+            entries: Vec::new(),
+        }
     }
 
     fn add_bytes(&mut self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
@@ -231,8 +429,8 @@ impl<W: Write + Seek> MrpackZipWriter<W> {
 
         let name = name.as_bytes();
         let name_length = u16::try_from(name.len()).context("A modpack path is too long")?;
-        let local_header_offset = u32::try_from(self.output.stream_position()?)
-            .context("Modpack exceeds the classic ZIP size limit")?;
+        let local_header_offset =
+            u32::try_from(self.output.stream_position()?).context("Modpack exceeds the classic ZIP size limit")?;
         write_u32(&mut self.output, ZIP_LOCAL_FILE)?;
         write_u16(&mut self.output, 20)?;
         write_u16(&mut self.output, ZIP_FLAGS)?;
@@ -270,8 +468,8 @@ impl<W: Write + Seek> MrpackZipWriter<W> {
             .stream_position()?
             .checked_sub(compressed_data_offset)
             .ok_or_else(|| anyhow!("Invalid compressed file length"))?;
-        let compressed_size = u32::try_from(compressed_size)
-            .context("A compressed modpack file exceeds the classic ZIP size limit")?;
+        let compressed_size =
+            u32::try_from(compressed_size).context("A compressed modpack file exceeds the classic ZIP size limit")?;
         let uncompressed_size = uncompressed_size as u32;
         let crc32 = hasher.finalize();
 
@@ -290,8 +488,8 @@ impl<W: Write + Seek> MrpackZipWriter<W> {
     }
 
     fn finish(mut self) -> anyhow::Result<W> {
-        let central_directory_offset = u32::try_from(self.output.stream_position()?)
-            .context("Modpack exceeds the classic ZIP size limit")?;
+        let central_directory_offset =
+            u32::try_from(self.output.stream_position()?).context("Modpack exceeds the classic ZIP size limit")?;
         for entry in &self.entries {
             write_u32(&mut self.output, ZIP_CENTRAL_FILE)?;
             write_u16(&mut self.output, 20)?;
@@ -318,8 +516,8 @@ impl<W: Write + Seek> MrpackZipWriter<W> {
             .stream_position()?
             .checked_sub(central_directory_offset as u64)
             .ok_or_else(|| anyhow!("Invalid ZIP central directory length"))?;
-        let central_directory_size = u32::try_from(central_directory_size)
-            .context("Modpack exceeds the classic ZIP size limit")?;
+        let central_directory_size =
+            u32::try_from(central_directory_size).context("Modpack exceeds the classic ZIP size limit")?;
         let entry_count = u16::try_from(self.entries.len()).context("Too many files in modpack")?;
         write_u32(&mut self.output, ZIP_END_CENTRAL)?;
         write_u16(&mut self.output, 0)?;
@@ -355,5 +553,3 @@ fn safe_file_stem(name: &str) -> String {
         .collect();
     safe.trim_matches(|character| character == ' ' || character == '.').to_owned()
 }
-
-

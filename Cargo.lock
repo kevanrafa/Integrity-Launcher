@@ -2429,6 +2429,7 @@ dependencies = [
  "schema",
  "serde",
  "serde_json",
+ "sha1",
  "strum",
  "t",
  "tar",
