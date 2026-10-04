@@ -55,6 +55,8 @@ fn main() {
     _ = std::env::set_current_dir(&launcher_dir);
 
     let socket = launcher_dir.join("launcher.sock");
+    #[cfg(windows)]
+    let pipe_name = launcher_pipe_name(&launcher_dir);
 
     let lockfile_path = launcher_dir.join("launcher.lock");
     let lockfile = match OpenOptions::new().read(true).write(true).create(true).open(&lockfile_path) {
@@ -82,7 +84,7 @@ fn main() {
         #[cfg(unix)]
         let bind = PlatformListener::bind(&socket);
         #[cfg(windows)]
-        let bind = PlatformListener::bind(std::ffi::OsStr::new("pandora-launcher-socket"));
+        let bind = PlatformListener::bind(&pipe_name);
 
         let mut listener = match bind {
             Ok(listener) => listener,
@@ -205,7 +207,7 @@ fn main() {
             #[cfg(unix)]
             let connect = PlatformClientStream::connect(&socket).await;
             #[cfg(windows)]
-            let connect = PlatformClientStream::connect(std::ffi::OsStr::new("pandora-launcher-socket")).await;
+            let connect = PlatformClientStream::connect(&pipe_name).await;
 
             let mut conn = match connect {
                 Ok(conn) => conn,
@@ -283,7 +285,6 @@ impl PlatformListener {
 
         let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
             .access_outbound(false)
-            .first_pipe_instance(true)
             .create(&pipe_name)?;
 
         Ok(Self { pipe_name, pipe, })
@@ -511,4 +512,13 @@ fn get_portable_dir() -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+#[cfg(windows)]
+fn launcher_pipe_name(launcher_dir: &Path) -> OsString {
+    let normalized = launcher_dir.to_string_lossy().to_lowercase();
+    let hash = normalized.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("integrity-launcher-{hash:016x}").into()
 }

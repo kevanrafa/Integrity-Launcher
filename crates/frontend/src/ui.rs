@@ -3,7 +3,7 @@ use std::{collections::VecDeque, sync::Arc};
 use bridge::{instance::InstanceID, message::MessageToBackend};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable, Icon, InteractiveElementExt, WindowExt, button::{Button, ButtonVariants}, h_flex, input::{Input, InputState}, scroll::ScrollableElement, tooltip::Tooltip, v_flex
+    ActiveTheme as _, Disableable, Icon, InteractiveElementExt, StyledExt, WindowExt, button::{Button, ButtonVariants}, h_flex, input::{Input, InputState}, scroll::ScrollableElement, tooltip::Tooltip, v_flex
 };
 use rustc_hash::FxHashMap;
 use schema::pandora_update::UpdatePrompt;
@@ -67,7 +67,7 @@ impl PageType {
         match self {
             PageType::Instances => t::instance::title().into(),
             PageType::Skins => t::skins::title().into(),
-            PageType::IntegrityModpacks => "Modpacks".into(),
+            PageType::IntegrityModpacks => "Integrity Modpack".into(),
             PageType::Modrinth { installing_for } => {
                 if installing_for.is_some() {
                     t::instance::content::install::from_modrinth().into()
@@ -351,6 +351,8 @@ impl LauncherUI {
         }
 
         let release_url = info.release_url.clone();
+        let latest = latest.to_owned();
+        let current = current.to_owned();
         let notification = gpui_component::notification::Notification::new()
             .autohide(false)
             .with_type(gpui_component::notification::NotificationType::Info)
@@ -382,6 +384,9 @@ impl LauncherUI {
             },
             PageType::Skins => {
                 Ok(LauncherPage::Skins(cx.new(|cx| SkinsPage::new(data, window, cx))))
+            },
+            PageType::IntegrityModpacks => {
+                Ok(LauncherPage::IntegrityModpacks(cx.new(|cx| IntegrityModpacksPage::new(data, window, cx))))
             },
             PageType::Modrinth { installing_for } => {
                 let installing_for = installing_for.as_ref().and_then(|name| InstanceEntries::find_id_by_name(&data.instances, name, cx));
@@ -639,6 +644,11 @@ impl Render for LauncherUI {
                 })));
 
         let content_group = MenuGroup::new(t::instance::content::title())
+            .child(MenuGroupItem::new("Integrity Modpack")
+                .active(page_type == PageType::IntegrityModpacks)
+                .on_click(cx.listener(|launcher, _, window, cx| {
+                    launcher.switch_page(PageType::IntegrityModpacks, &[], window, cx);
+                })))
             .child(MenuGroupItem::new(t::modrinth::name())
                 .active(matches!(page_type, PageType::Modrinth { installing_for: None } | PageType::ModrinthProject { install_for: None, .. }))
                 .on_click(cx.listener(|launcher, _, window, cx| {
@@ -849,4 +859,28 @@ fn open_bug_report_url(window: &mut Window, cx: &mut App) {
     }
 
     crate::open_external_url(&format!("{BUG_REPORT_URL}?body={}", urlencoding::encode(&body)), window, cx);
+}
+
+fn open_news_dialog(items: Option<Vec<IntegrityNewsItem>>, error: Option<SharedString>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let content = if let Some(error) = error.clone() {
+            v_flex().gap_2().child(error)
+        } else if let Some(items) = items.clone() {
+            v_flex().gap_3().children(items.into_iter().map(|item| {
+                let mut card = v_flex().gap_1().child(div().font_semibold().child(
+                    item.title.map(|value| SharedString::new(value.to_string())).unwrap_or_else(|| "Integrity Modpack".into()),
+                ));
+                if let Some(timestamp) = item.timestamp {
+                    card = card.child(div().text_xs().child(SharedString::new(timestamp.to_string())));
+                }
+                if let Some(content) = item.content {
+                    card = card.child(div().child(SharedString::new(content.to_string())));
+                }
+                card
+            }))
+        } else {
+            v_flex().child("News are not available yet.")
+        };
+        dialog.title("Integrity News").child(content)
+    });
 }

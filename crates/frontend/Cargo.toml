@@ -41,8 +41,12 @@ log.workspace = true
 strum.workspace = true
 urlencoding.workspace = true
 futures.workspace = true
+flate2.workspace = true
+tar.workspace = true
+url.workspace = true
 itertools.workspace = true
 command.workspace = true
+crc32fast.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows.workspace = true

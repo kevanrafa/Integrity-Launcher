@@ -42,6 +42,17 @@ impl Page for InstancePage {
         let id = instance.id;
         let name = instance.name.clone();
         let backend_handle = self.backend_handle.clone();
+        let (instance_name, minecraft_dir, minecraft_version, loader, loader_version, status) = {
+            let instance = self.instance.read(cx);
+            (
+                instance.name.to_string(),
+                instance.dot_minecraft_folder.to_path_buf(),
+                instance.configuration.minecraft_version.to_string(),
+                instance.configuration.loader,
+                instance.configuration.preferred_loader_version.map(|version| version.to_string()),
+                instance.status,
+            )
+        };
 
         let button = match instance.status {
             InstanceStatus::NotRunning => {
@@ -132,7 +143,24 @@ impl Page for InstancePage {
             }
         });
 
-        h_flex().gap_3().child(button).child(open_dot_minecraft_button)
+        let export_button = Button::new("export_instance_mrpack")
+            .outline()
+            .icon(PandoraIcon::Download)
+            .label("Export .mrpack")
+            .on_click(cx.listener(move |_, _, window, cx| {
+                crate::modals::export_modpack::open_export_modpack_dialog(
+                    instance_name.clone(),
+                    minecraft_dir.clone(),
+                    minecraft_version.clone(),
+                    loader,
+                    loader_version.clone(),
+                    status,
+                    window,
+                    cx,
+                );
+            }));
+
+        h_flex().gap_3().child(button).child(open_dot_minecraft_button).child(export_button)
     }
 
     fn scrollable(&self, _cx: &App) -> bool {

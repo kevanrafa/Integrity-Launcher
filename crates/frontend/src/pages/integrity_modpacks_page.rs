@@ -1,27 +1,42 @@
-use gpui::{prelude::*, *};
-use gpui_component::{
-    ActiveTheme, Icon, WindowExt, button::{Button, ButtonVariants}, h_flex, skeleton::Skeleton, v_flex
+use bridge::{
+    handle::BackendHandle,
+    install::{ContentDownload, ContentInstall, ContentInstallFile, ContentInstallPath, InstallTarget},
 };
+use futures::AsyncReadExt;
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::{
+    ActiveTheme, StyledExt, WindowExt,
+    button::{Button, ButtonVariants},
+    h_flex,
+    skeleton::Skeleton,
+    v_flex,
+};
+use schema::content::ContentSource;
 
 use crate::{
-    component::{error_alert::ErrorAlert, responsive_grid::ResponsiveGrid},
+    entity::DataEntities,
     icon::PandoraIcon,
-    integrity_api::{self, IntegrityModpack, IntegrityModpackCatalog},
+    integrity_api::{self, GitHubEntry},
     pages::page::Page,
 };
 
 pub struct IntegrityModpacksPage {
-    catalog: Option<IntegrityModpackCatalog>,
+    backend_handle: BackendHandle,
+    entries: Option<Vec<GitHubEntry>>,
     error: Option<SharedString>,
     _load_task: Task<()>,
+    _download_task: Task<()>,
 }
 
 impl IntegrityModpacksPage {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(data: &DataEntities, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
-            catalog: None,
+            backend_handle: data.backend_handle.clone(),
+            entries: None,
             error: None,
             _load_task: Task::ready(()),
+            _download_task: Task::ready(()),
         };
         page.reload(cx);
         page
@@ -29,14 +44,13 @@ impl IntegrityModpacksPage {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.error = None;
-        self.catalog = None;
-
+        self.entries = None;
         let client = cx.http_client();
         self._load_task = cx.spawn(async move |page, cx| {
-            let result = integrity_api::load_modpack_catalog(client).await;
+            let result = integrity_api::fetch_modpack_files(client).await;
             let _ = page.update(cx, |page, cx| {
                 match result {
-                    Ok(catalog) => page.catalog = Some(catalog),
+                    Ok(entries) => page.entries = Some(entries),
                     Err(error) => page.error = Some(SharedString::new(error.to_string())),
                 }
                 cx.notify();
@@ -44,138 +58,75 @@ impl IntegrityModpacksPage {
         });
     }
 
-    fn render_section(
-        &self,
-        title: &'static str,
-        items: &[IntegrityModpack],
-        featured: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let card_size = Size::new(
-            gpui::AvailableSpace::Definite(px(if featured { 340.0 } else { 300.0 })),
-            gpui::AvailableSpace::MinContent,
-        );
-
-        v_flex()
-            .gap_3()
-            .child(div().text_xl().font_semibold().child(title))
-            .when_else(items.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No modpacks available yet."),
-                )
-            }, |this| {
-                this.child(
-                    ResponsiveGrid::new(card_size)
-                        .size_full()
-                        .gap_4()
-                        .children(items.iter().enumerate().map(|(index, modpack)| {
-                            self.render_modpack_card(modpack, featured, index, window, cx)
-                        })),
-                )
-            })
-    }
-
-    fn render_modpack_card(
-        &self,
-        modpack: &IntegrityModpack,
-        featured: bool,
-        index: usize,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let theme = cx.theme();
-        let name = SharedString::new(modpack.display_name());
-        let version = SharedString::new(modpack.display_version());
-        let loader_line = SharedString::new(modpack.loader_line());
-        let description = modpack
-            .description
-            .as_ref()
-            .map(|value| SharedString::new(value.clone()))
-            .unwrap_or_else(|| "No description provided.".into());
-
-        let image = if let Some(icon_url) = &modpack.icon_url
-            && !icon_url.is_empty()
-        {
-            gpui::img(SharedUri::from(icon_url.as_ref()))
-                .with_fallback(|| Skeleton::new().rounded_lg().size_14().into_any_element())
-                .into_any_element()
-        } else {
-            gpui::img(ImageSource::Resource(Resource::Embedded("images/default_mod.png".into())))
-                .into_any_element()
+    fn install_entry(&mut self, entry: GitHubEntry, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = entry.download_url.clone() else {
+            window.push_notification(
+                gpui_component::notification::Notification::new()
+                    .autohide(false)
+                    .with_type(gpui_component::notification::NotificationType::Error)
+                    .title(format!("No download link for {}", entry.name)),
+                cx,
+            );
+            return;
         };
 
-        let install_button = Button::new(("integrity-install", featured, index))
-            .success()
-            .icon(PandoraIcon::Download)
-            .label(t::instance::content::install::label())
-            .on_click({
-                let download_url = modpack.download_url.clone();
-                let name = name.clone();
-                move |_, window, cx| {
-                    cx.stop_propagation();
-                    if let Some(download_url) = &download_url {
-                        crate::open_external_url(download_url, window, cx);
-                    } else {
-                        let notification = gpui_component::notification::Notification::new()
-                            .autohide(false)
-                            .with_type(gpui_component::notification::NotificationType::Error)
-                            .title(format!("No download URL for {name}"));
-                        window.push_notification(notification, cx);
-                    }
+        let client = cx.http_client();
+        let name = entry.name;
+        let backend_handle = self.backend_handle.clone();
+        let page_entity = cx.entity();
+        self._download_task = window.spawn(cx, async move |cx| {
+            let result = async {
+                let mut response = client.get(&url, ().into(), true).await.map_err(|e| anyhow::anyhow!(e))?;
+                if !response.status().is_success() {
+                    anyhow::bail!("Download failed with status {}", response.status());
                 }
-            });
+                let mut bytes = Vec::new();
+                response.body_mut().read_to_end(&mut bytes).await?;
+                let path = std::env::temp_dir().join(format!(
+                    "integrity-modpack-{}-{index}.mrpack",
+                    uuid::Uuid::new_v4()
+                ));
+                std::fs::write(&path, &bytes)?;
+                Ok::<_, anyhow::Error>(path)
+            }
+            .await;
 
-        let changelog_button = modpack.changelog.as_ref().map(|changelog| {
-            Button::new(("integrity-changelog", featured, index))
-                .outline()
-                .icon(PandoraIcon::BookOpen)
-                .label("Changelog")
-                .on_click({
-                    let changelog = changelog.clone();
-                    move |_, window, cx| {
-                        cx.stop_propagation();
-                        crate::open_external_url(&changelog, window, cx);
-                    }
-                })
+            match result {
+                Ok(path) => {
+                    let instance_name = std::path::Path::new(&name)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or(&name);
+                    let content = ContentInstall {
+                        target: InstallTarget::NewInstance {
+                            name: Some(std::sync::Arc::from(instance_name)),
+                        },
+                        loader_hint: schema::loader::Loader::Unknown,
+                        version_hint: None,
+                        files: std::sync::Arc::from([ContentInstallFile {
+                            replace_old: None,
+                            path: ContentInstallPath::Automatic,
+                            download: ContentDownload::File { path },
+                            content_source: ContentSource::Manual,
+                        }]),
+                    };
+                    let _ = page_entity.update_in(cx, |_, window, cx| {
+                        crate::root::start_install(content, &backend_handle, window, cx);
+                    });
+                }
+                Err(error) => {
+                    let _ = page_entity.update_in(cx, |_, window, cx| {
+                        window.push_notification(
+                            gpui_component::notification::Notification::new()
+                                .autohide(false)
+                                .with_type(gpui_component::notification::NotificationType::Error)
+                                .title(format!("Unable to install {name}: {error}")),
+                            cx,
+                        );
+                    });
+                }
+            }
         });
-
-        v_flex()
-            .gap_3()
-            .p_4()
-            .min_h(px(if featured { 230.0 } else { 210.0 }))
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(div().size_14().min_w_14().min_h_14().child(image))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_lg().font_semibold().line_clamp(1).child(name))
-                            .child(div().text_sm().text_color(theme.muted_foreground).child(loader_line))
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(version)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .line_height(px(20.0))
-                    .line_clamp(if featured { 4 } else { 3 })
-                    .child(description),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(install_button)
-                    .when_some(changelog_button, |this, button| this.child(button)),
-            )
     }
 }
 
@@ -194,28 +145,67 @@ impl Page for IntegrityModpacksPage {
 }
 
 impl Render for IntegrityModpacksPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(error) = self.error.clone() {
-            return div()
-                .p_4()
-                .child(ErrorAlert::new("Unable to load Integrity Modpack API".into(), error))
-                .into_any_element();
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let section = v_flex()
+            .gap_3()
+            .child(div().text_xl().font_semibold().child("Modpacks from GitHub"))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                "Modpacks are loaded from kevanrafa/Modpackornews. Refresh to check for new packs.",
+            ));
 
-        let Some(catalog) = &self.catalog else {
-            return v_flex()
-                .p_4()
+        let content = match (&self.entries, &self.error) {
+            (Some(entries), _) if entries.is_empty() => div()
+                .text_color(theme.muted_foreground)
+                .child("No .mrpack files were found in the repository.")
+                .into_any_element(),
+            (Some(entries), _) => v_flex()
+                .gap_2()
+                .children(entries.iter().enumerate().map(|(index, entry)| {
+                    let entry = entry.clone();
+                    let label = format!("{} · {}", entry.name, format_size(entry.size));
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .p_3()
+                        .gap_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(div().flex_1().child(label))
+                        .child(
+                            Button::new(format!("github-install-{index}"))
+                                .success()
+                                .icon(PandoraIcon::Download)
+                                .label("Download & Install")
+                                .on_click(cx.listener(move |page, _, window, cx| {
+                                    page.install_entry(entry.clone(), index, window, cx);
+                                })),
+                        )
+                }))
+                .into_any_element(),
+            (_, Some(error)) => div()
+                .text_color(theme.danger)
+                .child(format!("Unable to load GitHub modpacks: {error}"))
+                .into_any_element(),
+            _ => v_flex()
                 .gap_4()
-                .child(Skeleton::new().w_full().h_32().rounded_lg())
-                .child(Skeleton::new().w_full().h_32().rounded_lg())
-                .into_any_element();
+                .child(Skeleton::new().w_full().h_12().rounded_lg())
+                .child(Skeleton::new().w_full().h_12().rounded_lg())
+                .into_any_element(),
         };
 
-        v_flex()
-            .p_4()
-            .gap_6()
-            .child(self.render_section("Featured Modpacks", &catalog.featured, true, window, cx))
-            .child(self.render_section("All Modpacks", &catalog.modpacks, false, window, cx))
-            .into_any_element()
+        v_flex().p_4().gap_4().child(section).child(content)
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
