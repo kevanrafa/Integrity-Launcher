@@ -6,3 +6,15 @@ flamegraph.svg
 heaptrack*
 .DS_Store
 .idea/
+
+# added by cleanup script
+node_modules/
+.venv/
+venv/
+target/
+dist/
+build/
+__pycache__/
+*.log
+*.tmp
+.gradle/
