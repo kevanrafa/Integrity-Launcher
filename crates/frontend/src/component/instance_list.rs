@@ -99,7 +99,7 @@ impl InstanceList {
         let play_button = render_play_button(item, index, self.backend_handle.clone());
 
         let theme = cx.theme();
-        let border_color = if is_torch { gpui::rgb(0xffa54a) } else { theme.border };
+        let border_color = if is_torch { gpui::rgb(0xffa54a).into() } else { theme.border };
         v_flex()
             .flex_1()
             .p_2()
