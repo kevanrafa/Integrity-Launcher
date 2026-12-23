@@ -83,3 +83,7 @@ Unlikely. This is a fork of Pandora Launcher, maintaining similar principles:
 - Original Pandora Launcher by Moulberry
 - Fork by Kriss (kevinrafa10)
 - Uses GPUi framework from Zed Industries
+
+## Notice
+
+Integrity Launcher is not affiliated with Torch Client.

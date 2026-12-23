@@ -74,11 +74,16 @@ impl InstanceList {
 
     pub fn render_card(&self, index: usize, cx: &mut App) -> Div {
         let item = &self.items[index];
-        let loader_and_version = format!(
-            "{} {}",
-            item.configuration.loader.name(),
-            item.configuration.minecraft_version.as_str(),
-        );
+        let is_torch = item.configuration.client_type == schema::instance::InstanceClientType::Torch;
+        let subtitle = if is_torch {
+            "Torch Client (Rust) • Integrity Launcher is not affiliated with Torch Client".to_string()
+        } else {
+            format!(
+                "{} {}",
+                item.configuration.loader.name(),
+                item.configuration.minecraft_version.as_str(),
+            )
+        };
 
         let icon = if let Some(icon) = item.icon.clone() {
             let transform = png_render_cache::ImageTransformation::Resize { width: 64, height: 64 };
@@ -94,6 +99,7 @@ impl InstanceList {
         let play_button = render_play_button(item, index, self.backend_handle.clone());
 
         let theme = cx.theme();
+        let border_color = if is_torch { gpui::rgb(0xffa54a) } else { theme.border };
         v_flex()
             .flex_1()
             .p_2()
@@ -101,7 +107,7 @@ impl InstanceList {
             .w_full()
             .min_w_64()
             .border_1()
-            .border_color(theme.border)
+            .border_color(border_color)
             .rounded(theme.radius_lg)
             .child(h_flex()
                 .w_full()
@@ -111,7 +117,7 @@ impl InstanceList {
                     .truncate()
                     .w_full()
                     .child(item.name.clone())
-                    .child(loader_and_version)
+                    .child(div().text_xs().text_color(theme.muted_foreground).child(subtitle))
                 )
             ).child(h_flex()
                 .gap_2()

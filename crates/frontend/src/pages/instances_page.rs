@@ -60,11 +60,43 @@ impl Page for InstancesPage {
                 crate::modals::create_instance::open_create_instance(this.metadata.clone(), this.instances.clone(),
                     this.backend_handle.clone(), window, cx);
             }));
+        let create_torch = Button::new("create_torch_instance")
+            .info()
+            .icon(PandoraIcon::Plus)
+            .label("Add Torch Client")
+            .on_click(cx.listener(|this, _, _window, cx| {
+                let names: std::collections::HashSet<String> = this
+                    .instances
+                    .read(cx)
+                    .entries
+                    .iter()
+                    .map(|(_, v)| v.read(cx).name.to_string())
+                    .collect();
+                let mut name = "Torch Client".to_string();
+                if names.contains(&name) {
+                    for i in 2..100 {
+                        let candidate = format!("Torch Client ({})", i);
+                        if !names.contains(&candidate) {
+                            name = candidate;
+                            break;
+                        }
+                    }
+                }
+                this.backend_handle.send(bridge::message::MessageToBackend::CreateTorchInstance {
+                    name: name.into(),
+                    icon: None,
+                });
+            }));
         // wrapping in div makes it not take up the full space of the titlebar
         let select_view = div()
             .child(Select::new(&self.view_dropdown).title_prefix(format!("{}: ", t::instance::view())));
 
-        h_flex().gap_3().child(create_instance).child(select_view)
+        h_flex()
+            .gap_3()
+            .child(create_instance)
+            .child(create_torch)
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Integrity Launcher is not affiliated with Torch Client"))
+            .child(select_view)
     }
 
     fn scrollable(&self, cx: &App) -> bool {
