@@ -1,5 +1,6 @@
 name: build
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches:
@@ -48,4 +49,35 @@ jobs:
         uses: rui314/setup-mold@v1
 
       - name: Run build command
-        run: cargo build --release --frozen --target ${{ matrix.platform.target }}
+        run: cargo build --release --frozen --target ${{ matrix.platform.target }} -p integrity_launcher -p bootstrapper
+
+      - name: Install NSIS (Windows)
+        if: contains(matrix.platform.os, 'windows')
+        shell: pwsh
+        run: choco install nsis -y
+
+      - name: Package Windows installer
+        if: contains(matrix.platform.os, 'windows')
+        shell: pwsh
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (!(Test-Path $makensis)) { $makensis = "makensis" }
+          Push-Location package\windows
+          & $makensis /DAPP_VERSION=${{ github.ref_name }} /DSOURCE_BOOTSTRAPPER_EXE="..\..\target\${{ matrix.platform.target }}\release\IntegrityLauncher.exe" /DSOURCE_APP_EXE="..\..\target\${{ matrix.platform.target }}\release\integrity_launcher.exe" installer.nsi
+          Pop-Location
+
+      - name: Upload Windows installer
+        if: contains(matrix.platform.os, 'windows')
+        uses: actions/upload-artifact@v4
+        with:
+          name: Integrity-Setup-${{ matrix.platform.os_name }}
+          path: package/windows/Integrity-Setup.exe
+
+      - name: Upload Windows binaries
+        if: contains(matrix.platform.os, 'windows')
+        uses: actions/upload-artifact@v4
+        with:
+          name: IntegrityLauncher-${{ matrix.platform.os_name }}
+          path: |
+            target/${{ matrix.platform.target }}/release/IntegrityLauncher.exe
+            target/${{ matrix.platform.target }}/release/integrity_launcher.exe
