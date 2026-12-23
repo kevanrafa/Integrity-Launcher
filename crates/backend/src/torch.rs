@@ -1,8 +1,15 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{
+    fs::File,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, bail};
-use bridge::instance::InstanceID;
+use anyhow::Context;
+use bridge::{instance::InstanceID, modal_action::ProgressTracker, safe_path::SafePath};
+use command::{PandoraCommand, PandoraStdioReadMode, PandoraStdioWriteMode};
+use futures::StreamExt;
+use rc_zip_sync::ReadZip;
 use serde::Deserialize;
 
 use crate::BackendState;
@@ -17,6 +24,7 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    size: usize,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -26,7 +34,11 @@ struct TorchInstallState {
 }
 
 impl BackendState {
-    pub async fn launch_torch_instance(self: &Arc<Self>, _id: InstanceID) -> anyhow::Result<()> {
+    pub async fn launch_torch_instance(
+        self: &Arc<Self>,
+        id: InstanceID,
+        tracker: &ProgressTracker,
+    ) -> anyhow::Result<()> {
         let torch_dir = self.directories.root_launcher_dir.join("torch-client");
         std::fs::create_dir_all(&torch_dir)?;
 
@@ -62,10 +74,10 @@ impl BackendState {
                 self.send.send_info(format!("Torch Client {} is up to date", release.tag_name));
                 path
             } else {
-                self.download_torch_release(&torch_dir, &release).await?
+                self.download_torch_release(&torch_dir, &release, tracker).await?
             }
         } else {
-            self.download_torch_release(&torch_dir, &release).await?
+            self.download_torch_release(&torch_dir, &release, tracker).await?
         };
 
         #[cfg(unix)]
@@ -78,25 +90,43 @@ impl BackendState {
             }
         }
 
-        let mut cmd = std::process::Command::new(&binary_path);
+        tracker.set_title("Starting Torch Client".into());
+        tracker.set_count(0);
+        tracker.set_total(0);
+        tracker.notify();
+
+        let mut cmd = PandoraCommand::new(binary_path.clone());
         cmd.current_dir(binary_path.parent().unwrap_or(&torch_dir));
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
-        cmd.spawn()
+        cmd.stdin(PandoraStdioWriteMode::Null);
+        cmd.stdout(PandoraStdioReadMode::Null);
+        cmd.stderr(PandoraStdioReadMode::Null);
+        let child = cmd
+            .spawn()
+            .await
             .with_context(|| format!("Failed to start Torch Client at {}", binary_path.display()))?;
+
+        if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
+            instance.processes.push(child.process);
+            instance.update_session();
+            self.quit_coordinator.set_can_quit(false);
+        }
 
         self.send.send_success("Torch Client launched");
         Ok(())
     }
 
-    async fn download_torch_release(&self, torch_dir: &Path, release: &GithubRelease) -> anyhow::Result<PathBuf> {
+    async fn download_torch_release(
+        &self,
+        torch_dir: &Path,
+        release: &GithubRelease,
+        tracker: &ProgressTracker,
+    ) -> anyhow::Result<PathBuf> {
         let asset = select_torch_asset(&release.assets)
             .context("No compatible Torch Client release asset found for this platform")?;
 
         self.send.send_info(format!("Downloading Torch Client {}...", release.tag_name));
 
-        let bytes = self
+        let response = self
             .redirecting_http_client
             .get(&asset.browser_download_url)
             .header("User-Agent", "IntegrityLauncher")
@@ -104,42 +134,65 @@ impl BackendState {
             .await
             .context("Failed to download Torch Client")?
             .error_for_status()
-            .context("Torch Client download returned an error")?
-            .bytes()
-            .await
-            .context("Failed to read Torch Client download")?;
+            .context("Torch Client download returned an error")?;
 
         let version_dir = torch_dir.join(&release.tag_name);
         std::fs::create_dir_all(&version_dir)?;
 
         let out_name = sanitize_asset_name(&asset.name);
         let out_path = version_dir.join(&out_name);
+        let total_size = response
+            .content_length()
+            .and_then(|size| usize::try_from(size).ok())
+            .unwrap_or(asset.size);
+        tracker.set_title(format!("Downloading Torch Client {}", release.tag_name).into());
+        tracker.set_count(0);
+        tracker.set_total(total_size);
+        tracker.notify();
 
-        let binary_path = if out_name.ends_with(".tar.gz") || out_name.ends_with(".tgz") {
-            let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.as_ref()));
+        let mut output = File::create(&out_path).with_context(|| format!("Failed to create {}", out_path.display()))?;
+        let mut stream = response.bytes_stream();
+        let mut downloaded_size = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("Failed to read Torch Client download")?;
+            output
+                .write_all(&chunk)
+                .with_context(|| format!("Failed to write {}", out_path.display()))?;
+            downloaded_size = downloaded_size.saturating_add(chunk.len());
+            tracker.add_count(chunk.len());
+            tracker.set_title(
+                format!(
+                    "Downloading Torch Client {} ({} / {})",
+                    release.tag_name,
+                    format_size(downloaded_size),
+                    format_size(total_size),
+                )
+                .into(),
+            );
+            tracker.notify();
+        }
+        output.flush().with_context(|| format!("Failed to flush {}", out_path.display()))?;
+        drop(output);
+
+        let normalized_name = out_name.to_ascii_lowercase();
+        let binary_path = if normalized_name.ends_with(".tar.gz") || normalized_name.ends_with(".tgz") {
+            tracker.set_title("Extracting Torch Client".into());
+            tracker.set_count(0);
+            tracker.set_total(0);
+            tracker.notify();
+            let gz = flate2::read::GzDecoder::new(File::open(&out_path)?);
             let mut archive = tar::Archive::new(gz);
             archive.unpack(&version_dir)?;
             find_binary(&version_dir).context("Downloaded Torch Client archive did not contain a runnable binary")?
-        } else if out_name.ends_with(".zip") {
-            let zip_path = version_dir.join("torch-client.zip");
-            std::fs::write(&zip_path, &bytes)?;
-            let status = std::process::Command::new("unzip")
-                .arg("-o")
-                .arg(&zip_path)
-                .arg("-d")
-                .arg(&version_dir)
-                .status();
-            match status {
-                Ok(s) if s.success() => {
-                    let _ = std::fs::remove_file(&zip_path);
-                    find_binary(&version_dir).context("Downloaded Torch Client zip did not contain a runnable binary")?
-                }
-                _ => {
-                    bail!("Torch Client download was a zip but 'unzip' is not available. Downloaded to {}", zip_path.display());
-                }
-            }
+        } else if normalized_name.ends_with(".zip") {
+            tracker.set_title("Extracting Torch Client".into());
+            tracker.set_count(0);
+            tracker.set_total(0);
+            tracker.notify();
+            extract_zip(&out_path, &version_dir)?;
+            let _ = std::fs::remove_file(&out_path);
+            find_binary(&version_dir).context("Downloaded Torch Client zip did not contain a runnable binary")?
         } else {
-            std::fs::write(&out_path, &bytes)?;
             out_path
         };
 
@@ -155,12 +208,57 @@ impl BackendState {
     }
 }
 
+fn extract_zip(zip_path: &Path, destination: &Path) -> anyhow::Result<()> {
+    let archive_file =
+        File::open(zip_path).with_context(|| format!("Failed to open Torch Client archive {}", zip_path.display()))?;
+    let archive = archive_file.read_zip().context("Failed to read Torch Client zip archive")?;
+
+    for entry in archive.entries() {
+        let Some(path) = SafePath::new(&entry.name) else {
+            log::warn!("Skipping unsafe path in Torch Client zip: {}", entry.name);
+            continue;
+        };
+        let output_path = path.to_path(destination);
+
+        match entry.kind() {
+            rc_zip_sync::rc_zip::EntryKind::Directory => {
+                std::fs::create_dir_all(&output_path)
+                    .with_context(|| format!("Failed to create {}", output_path.display()))?;
+            },
+            rc_zip_sync::rc_zip::EntryKind::File => {
+                if let Some(parent) = output_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("Failed to create {}", parent.display()))?;
+                }
+                let mut output = File::create(&output_path)
+                    .with_context(|| format!("Failed to create {}", output_path.display()))?;
+                std::io::copy(&mut entry.reader(), &mut output)
+                    .with_context(|| format!("Failed to extract {}", output_path.display()))?;
+            },
+            rc_zip_sync::rc_zip::EntryKind::Symlink => {
+                log::warn!("Skipping symlink in Torch Client zip: {}", entry.name);
+            },
+        }
+    }
+
+    Ok(())
+}
+
 fn sanitize_asset_name(name: &str) -> String {
-    Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("torch-client")
-        .to_string()
+    Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("torch-client").to_string()
+}
+
+fn format_size(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+
+    if bytes >= MIB as usize {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= KIB as usize {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 fn select_torch_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
@@ -174,8 +272,16 @@ fn select_torch_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
 
         let os_match = match os {
             "linux" => name.contains("linux"),
-            "windows" => name.contains("windows") || name.contains("win"),
-            "macos" => name.contains("macos") || name.contains("darwin") || name.contains("apple") || name.contains("osx"),
+            "windows" => {
+                name.contains("windows")
+                    || name.contains("win32")
+                    || name.contains("win64")
+                    || name.starts_with("win-")
+                    || name.contains("-win-")
+            },
+            "macos" => {
+                name.contains("macos") || name.contains("darwin") || name.contains("apple") || name.contains("osx")
+            },
             _ => false,
         };
         if !os_match {
@@ -216,18 +322,16 @@ fn find_binary(dest: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut stack = vec![dest.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue; };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
                 continue;
             }
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
             if !name.contains("torch") {
                 continue;
             }
