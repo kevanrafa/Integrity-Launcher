@@ -100,8 +100,10 @@ Function BootCheckPage
   ${NSD_CreateLabel} 0 0 100% 24u "integrity-setup --boot-check --secure"
   Pop $0
 
-  ${NSD_CreateLabel} 0 28u 100% 80u "> initializing integrity setup...$\r$\n> trying to connect to KrissReison Core System...$\r$\n> package version: ${APP_VERSION}$\r$\n> launcher will check GitHub (kevanrafa/Integrity-Launcher) for updates on startup.$\r$\n> status: ready to install."
+  ${NSD_CreateLabel} 0 28u 100% 90u "> initializing integrity setup...$\r$\n> trying to connect to KrissReison Core System...$\r$\n> package version: ${APP_VERSION}$\r$\n> launcher will check GitHub (kevanrafa/Integrity-Launcher) for updates on startup.$\r$\n> status: ready to install."
   Pop $0
+
+  nsDialogs::Show
 FunctionEnd
 
 Function BootCheckPageLeave
@@ -120,24 +122,29 @@ Function OptionsPage
 
   ${NSD_CreateCheckbox} 0 0 100% 12u "Create Start Menu shortcut"
   Pop $0
-  ${NSD_Check} $0
-  StrCpy $DoStartMenuShortcut ${BST_CHECKED}
+  ${If} $DoStartMenuShortcut == ${BST_CHECKED}
+    ${NSD_Check} $0
+  ${EndIf}
   ${NSD_OnClick} $0 OnStartMenuToggle
 
   ${NSD_CreateCheckbox} 0 20u 100% 12u "Create Desktop shortcut"
   Pop $CreateDesktopShortcut
-  ${NSD_Check} $CreateDesktopShortcut
-  StrCpy $DoDesktopShortcut ${BST_CHECKED}
+  ${If} $DoDesktopShortcut == ${BST_CHECKED}
+    ${NSD_Check} $CreateDesktopShortcut
+  ${EndIf}
   ${NSD_OnClick} $CreateDesktopShortcut OnDesktopToggle
 
   ${NSD_CreateCheckbox} 0 40u 100% 12u "Keep existing instances && data (recommended)"
   Pop $KeepExistingData
-  ${NSD_Check} $KeepExistingData
-  StrCpy $DoKeepExistingData ${BST_CHECKED}
+  ${If} $DoKeepExistingData == ${BST_CHECKED}
+    ${NSD_Check} $KeepExistingData
+  ${EndIf}
   ${NSD_OnClick} $KeepExistingData OnKeepDataToggle
 
   ${NSD_CreateLabel} 0 64u 100% 56u "Install location:$\r$\n$INSTDIR$\r$\n$\r$\nIntegrity Launcher data is stored separately in:$\r$\n${APP_DATA_DIR}$\r$\n(existing data is not removed by this installer)"
   Pop $0
+
+  nsDialogs::Show
 FunctionEnd
 
 Function OnStartMenuToggle
@@ -291,7 +298,11 @@ Section "Integrity Launcher" SEC_MAIN
     FileWrite $1 "}$\r$\n"
     FileClose $1
 
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$TEMP\il_merge.ps1" -Dst "${APP_DATA_DIR}" -SrcA "$MergeSrcA" -SrcB "$MergeSrcB"'
+    ${If} $MergeSrcB != ""
+      nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$TEMP\il_merge.ps1" -Dst "${APP_DATA_DIR}" -SrcA "$MergeSrcA" -SrcB "$MergeSrcB"'
+    ${Else}
+      nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$TEMP\il_merge.ps1" -Dst "${APP_DATA_DIR}" -SrcA "$MergeSrcA"'
+    ${EndIf}
     Pop $0
     Pop $1
     Delete "$TEMP\il_merge.ps1"
