@@ -1138,6 +1138,53 @@ impl BackendState {
         Some(instance_dir.clone())
     }
 
+    pub async fn create_torch_instance(&self, name: &str, icon: Option<EmbeddedOrRaw>) -> Option<PathBuf> {
+        log::info!("Creating torch instance {name}");
+        if !crate::is_single_component_path_str(&name) {
+            self.send.send_warning(format!("Unable to create instance, name must not be a path: {}", name));
+            return None;
+        }
+        if !sanitize_filename::is_sanitized_with_options(&*name, sanitize_filename::OptionsForCheck { windows: true, ..Default::default() }) {
+            self.send.send_warning(format!("Unable to create instance, name is invalid: {}", name));
+            return None;
+        }
+        if self.instance_state.read().instances.iter().any(|i| i.name == name) {
+            self.send.send_warning("Unable to create instance, name is already used".to_string());
+            return None;
+        }
+
+        self.file_watching.write().watch_filesystem(self.directories.instances_dir.clone(), WatchTarget::InstancesDir);
+
+        let instance_dir = self.directories.instances_dir.join(name);
+        _ = std::fs::create_dir_all(&instance_dir);
+
+        let mut instance_info = InstanceConfiguration::new_torch();
+
+        match icon {
+            Some(EmbeddedOrRaw::Embedded(e)) => {
+                instance_info.instance_fallback_icon = Some(e.into());
+            },
+            Some(EmbeddedOrRaw::Raw(image_bytes)) => {
+                if let Ok(format) = image::guess_format(&*image_bytes) {
+                    if format == ImageFormat::Png {
+                        let icon_path = instance_dir.join("icon.png");
+                        crate::write_safe(&icon_path, &*image_bytes).unwrap();
+                    } else {
+                        self.send.send_error("Unable to apply icon: only pngs are supported");
+                    }
+                } else {
+                    self.send.send_error("Unable to apply icon: unknown format");
+                }
+            },
+            None => {},
+        }
+
+        let info_path = instance_dir.join("info_v1.json");
+        crate::write_safe(&info_path, serde_json::to_string(&instance_info).unwrap().as_bytes()).unwrap();
+
+        Some(instance_dir.clone())
+    }
+
     pub async fn rename_instance(self: &Arc<Self>, id: InstanceID, name: &str) {
         if !crate::is_single_component_path_str(&name) {
             self.send.send_warning(format!("Unable to rename instance, name must not be a path: {}", name));

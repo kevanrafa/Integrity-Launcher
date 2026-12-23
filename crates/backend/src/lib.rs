@@ -32,6 +32,7 @@ mod server_list_pinger;
 mod shortcut;
 mod skin_manager;
 mod syncing;
+mod torch;
 mod update;
 
 pub(crate) fn is_single_component_path_str(path: &str) -> bool {

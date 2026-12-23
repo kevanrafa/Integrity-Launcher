@@ -87,6 +87,9 @@ impl BackendState {
             MessageToBackend::CreateInstance { name, version, loader, icon } => {
                 self.create_instance(&name, &version, loader, icon).await;
             },
+            MessageToBackend::CreateTorchInstance { name, icon } => {
+                self.create_torch_instance(&name, icon).await;
+            },
             MessageToBackend::DeleteInstance { id } => {
                 if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
                     let result = std::fs::remove_dir_all(&instance.root_path);
@@ -1935,6 +1938,19 @@ impl BackendState {
                 }
                 self.send.send(instance.create_modify_message());
             }
+        }
+
+        if configuration.client_type == schema::instance::InstanceClientType::Torch {
+            let tracker = ProgressTracker::new(Arc::from("Launching Torch Client"), self.send.clone());
+            modal_action.trackers.push(tracker.clone());
+            let result = self.launch_torch_instance(id).await;
+            let is_err = result.is_err();
+            if let Err(err) = result {
+                log::error!("Failed to launch Torch Client: {:?}", err);
+                modal_action.set_error_message(format!("{}", err).into());
+            }
+            tracker.set_finished(ProgressTrackerFinishType::from_err(is_err));
+            return;
         }
 
         let Some(login_info) = self.get_login_info(&modal_action, configuration.preferred_account).await else {
