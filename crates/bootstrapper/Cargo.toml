@@ -1,0 +1,17 @@
+[package]
+name = "bootstrapper"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "IntegrityLauncher"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+native-dialog.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
