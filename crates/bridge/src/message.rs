@@ -36,6 +36,10 @@ pub enum MessageToBackend {
         loader: Loader,
         icon: Option<EmbeddedOrRaw>,
     },
+    CreateTorchInstance {
+        name: Ustr,
+        icon: Option<EmbeddedOrRaw>,
+    },
     DeleteInstance {
         id: InstanceID,
     },

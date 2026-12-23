@@ -7,10 +7,20 @@ use uuid::Uuid;
 
 use crate::loader::Loader;
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceClientType {
+    #[default]
+    MinecraftJava,
+    Torch,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct InstanceConfiguration {
     pub minecraft_version: Ustr,
     pub loader: Loader,
+    #[serde(default)]
+    pub client_type: InstanceClientType,
     #[serde(default, skip_serializing_if = "crate::skip_if_none")]
     pub preferred_loader_version: Option<Ustr>,
     #[serde(default, deserialize_with = "crate::try_deserialize", skip_serializing_if = "crate::skip_if_none")]
@@ -40,6 +50,7 @@ impl InstanceConfiguration {
         Self {
             minecraft_version,
             loader,
+            client_type: InstanceClientType::MinecraftJava,
             preferred_loader_version: None,
             preferred_account: None,
             memory: None,
@@ -51,6 +62,25 @@ impl InstanceConfiguration {
             instance_fallback_icon: None,
             disable_file_syncing: false,
             sandbox: false,  // todo: for now, off by default. In the future, turn this on by default
+        }
+    }
+
+    pub fn new_torch() -> Self {
+        Self {
+            minecraft_version: Ustr::from("torch"),
+            loader: Loader::Vanilla,
+            client_type: InstanceClientType::Torch,
+            preferred_loader_version: None,
+            preferred_account: None,
+            memory: None,
+            wrapper_command: None,
+            jvm_flags: None,
+            jvm_binary: None,
+            linux_wrapper: None,
+            system_libraries: None,
+            instance_fallback_icon: None,
+            disable_file_syncing: true,
+            sandbox: false,
         }
     }
 }
