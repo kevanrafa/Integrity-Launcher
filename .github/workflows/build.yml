@@ -49,7 +49,7 @@ jobs:
         uses: rui314/setup-mold@v1
 
       - name: Run build command
-        run: cargo build --release --frozen --target ${{ matrix.platform.target }}
+        run: cargo build --release --frozen --target ${{ matrix.platform.target }} -p integrity_launcher -p bootstrapper
 
       - name: Install NSIS (Windows)
         if: contains(matrix.platform.os, 'windows')
