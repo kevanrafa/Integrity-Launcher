@@ -39,7 +39,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install needed packages on Linux
         run: sudo apt-get update --yes && sudo apt-get install --yes libssl-dev libdbus-1-dev libx11-xcb1 libxkbcommon-x11-dev pkg-config libseccomp-dev libfontconfig-dev
@@ -48,23 +48,83 @@ jobs:
       - name: Install mold linker
         uses: rui314/setup-mold@v1
 
-      - name: Run build command
+      - name: Resolve version metadata (Windows)
+        id: meta
+        if: contains(matrix.platform.os, 'windows')
+        shell: pwsh
+        env:
+          GH_REF_TYPE: ${{ github.ref_type }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $shortSha = $env:GH_SHA.Substring(0, 8)
+          $baselineTag = ""
+          if ($env:GH_REF_TYPE -eq "tag" -and $env:GH_REF_NAME -match '^v\d') {
+            $appVersion = $env:GH_REF_NAME.TrimStart('v')
+            $updateTag = $env:GH_REF_NAME
+          } else {
+            $appVersion = "0.1.0-dev+$shortSha"
+            $updateTag = "dev-$shortSha"
+            try {
+              $headers = @{ "Accept" = "application/vnd.github+json"; "User-Agent" = "IntegrityLauncher-CI" }
+              if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+              $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GH_REPO/releases/latest" -Headers $headers -TimeoutSec 10
+              if ($latest.tag_name) { $baselineTag = [string]$latest.tag_name }
+            } catch {
+              Write-Warning "Could not fetch latest release tag: $($_.Exception.Message)"
+            }
+          }
+          "app_version=$appVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "update_tag=$updateTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "baseline_tag=$baselineTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "app_version=$appVersion update_tag=$updateTag baseline_tag=$baselineTag"
+
+      - name: Run build command (Windows)
+        if: contains(matrix.platform.os, 'windows')
+        env:
+          INTEGRITY_LAUNCHER_VERSION: ${{ steps.meta.outputs.app_version }}
         run: cargo build --release --frozen --target ${{ matrix.platform.target }} -p integrity_launcher -p bootstrapper
+
+      - name: Run build command (Unix)
+        if: ${{ !contains(matrix.platform.os, 'windows') }}
+        run: cargo build --release --frozen --target ${{ matrix.platform.target }} -p integrity_launcher
 
       - name: Install NSIS (Windows)
         if: contains(matrix.platform.os, 'windows')
         shell: pwsh
-        run: choco install nsis -y
+        run: |
+          if (!(Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and !(Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
 
       - name: Package Windows installer
         if: contains(matrix.platform.os, 'windows')
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          UPDATE_TAG: ${{ steps.meta.outputs.update_tag }}
+          BASELINE_TAG: ${{ steps.meta.outputs.baseline_tag }}
+          TARGET_TRIPLE: ${{ matrix.platform.target }}
         run: |
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           if (!(Test-Path $makensis)) { $makensis = "makensis" }
           Push-Location package\windows
-          & $makensis /DAPP_VERSION=${{ github.ref_name }} /DSOURCE_BOOTSTRAPPER_EXE="..\..\target\${{ matrix.platform.target }}\release\IntegrityLauncher.exe" /DSOURCE_APP_EXE="..\..\target\${{ matrix.platform.target }}\release\integrity_launcher.exe" installer.nsi
-          Pop-Location
+          try {
+            & $makensis `
+              "/DAPP_VERSION=$env:APP_VERSION" `
+              "/DUPDATE_TAG=$env:UPDATE_TAG" `
+              "/DBASELINE_TAG=$env:BASELINE_TAG" `
+              "/DSOURCE_BOOTSTRAPPER_EXE=..\..\target\$env:TARGET_TRIPLE\release\IntegrityLauncher.exe" `
+              "/DSOURCE_APP_EXE=..\..\target\$env:TARGET_TRIPLE\release\integrity_launcher.exe" `
+              installer.nsi
+            if ($LASTEXITCODE -ne 0) {
+              throw "makensis failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Pop-Location
+          }
 
       - name: Upload Windows installer
         if: contains(matrix.platform.os, 'windows')
