@@ -1,10 +1,10 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+
 
 const RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/kevanrafa/Integrity-Launcher/releases/latest";
@@ -39,9 +39,19 @@ struct ProgressState {
 }
 
 fn main() {
+    print_banner();
     if let Err(err) = run() {
         show_error(&format!("Integrity Launcher failed to start:\n{err:#}"));
     }
+}
+
+fn print_banner() {
+    println!();
+    println!("  ╔══════════════════════════════════════════════╗");
+    println!("  ║      INTEGRITY LAUNCHER // UPDATER           ║");
+    println!("  ║      secure channel: github.com/kevanrafa     ║");
+    println!("  ╚══════════════════════════════════════════════╝");
+    println!();
 }
 
 fn run() -> anyhow::Result<()> {
@@ -79,8 +89,8 @@ fn run() -> anyhow::Result<()> {
     }
 
     let progress = Arc::new(Mutex::new(ProgressState {
-        message: "Checking for updates...".to_string(),
-        percent: 5,
+        message: "Booting updater core...".to_string(),
+        percent: 2,
         done: false,
         error: None,
         skip_warning: false,
@@ -150,7 +160,7 @@ fn run() -> anyhow::Result<()> {
             (p.done, p.message.clone(), p.percent)
         };
         if msg != last_msg || pct != last_pct {
-            eprintln!("[{pct:>3}%] {msg}");
+            print_progress(pct, &msg);
             last_msg = msg;
             last_pct = pct;
         }
@@ -193,7 +203,8 @@ async fn check_and_update(
     state_path: &Path,
     progress: Arc<Mutex<ProgressState>>,
 ) -> anyhow::Result<UpdateOutcome> {
-    set_progress(&progress, "Checking latest release on GitHub...", 8);
+    set_progress(&progress, "Connecting to GitHub: kevanrafa/Integrity-Launcher...", 8);
+    set_progress(&progress, "Checking latest release on GitHub...", 15);
 
     let client = reqwest::Client::builder()
         .user_agent("IntegrityLauncher-Bootstrapper")
@@ -225,7 +236,7 @@ async fn check_and_update(
         && (installed.tag == release.tag_name
             || installed.skip_tag.as_deref() == Some(release.tag_name.as_str()))
     {
-        set_progress(&progress, "Already up to date.", 100);
+        set_progress(&progress, &format!("Local build is up to date ({}). Launching...", release.tag_name), 100);
         return Ok(UpdateOutcome::UpToDate);
     }
 
@@ -238,7 +249,7 @@ async fn check_and_update(
 
     set_progress(
         &progress,
-        &format!("Downloading update {}...", release.tag_name),
+        &format!("New version found: {}. Starting download...", release.tag_name),
         10,
     );
 
@@ -273,15 +284,14 @@ async fn check_and_update(
             } else {
                 50
             };
-            set_progress(
-                &progress,
-                &format!(
-                    "Downloading {}... ({:.1} MB)",
-                    release.tag_name,
-                    downloaded as f64 / (1024.0 * 1024.0)
-                ),
-                pct.min(95),
-            );
+            let downloaded_mb = downloaded as f64 / (1024.0 * 1024.0);
+            let total_mb = total as f64 / (1024.0 * 1024.0);
+            let msg = if total > 0 {
+                format!("Downloading {} | {:.1}MB/{:.1}MB", release.tag_name, downloaded_mb, total_mb)
+            } else {
+                format!("Downloading {} | {:.1}MB", release.tag_name, downloaded_mb)
+            };
+            set_progress(&progress, &msg, pct.min(95));
         }
         file.flush()?;
         drop(file);
@@ -343,7 +353,7 @@ async fn check_and_update(
         std::fs::rename(&state_tmp, state_path)?;
     }
 
-    set_progress(&progress, "Update installed.", 100);
+    set_progress(&progress, &format!("Update {} installed. Launching Integrity Launcher...", release.tag_name), 100);
     Ok(UpdateOutcome::Updated(release.tag_name))
 }
 
@@ -362,6 +372,15 @@ fn set_progress(progress: &Arc<Mutex<ProgressState>>, message: &str, percent: u3
     let mut p = progress.lock().unwrap();
     p.message = message.to_string();
     p.percent = percent;
+}
+
+fn print_progress(percent: u32, message: &str) {
+    let width = 28usize;
+    let pct = percent.min(100) as usize;
+    let filled = (pct * width) / 100;
+    let empty = width - filled;
+    let bar = format!("{}{}", "#".repeat(filled), "-".repeat(empty));
+    println!("[{bar}] {pct:>3}% | {message}");
 }
 
 fn select_windows_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
