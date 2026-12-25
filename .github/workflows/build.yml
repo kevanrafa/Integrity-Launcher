@@ -1,6 +1,13 @@
 name: build
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to upload assets to (optional)'
+        required: false
+        type: string
+  release:
+    types: [published]
   pull_request:
   push:
     branches:
@@ -8,10 +15,13 @@ on:
     tags-ignore:
       - "**"
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         platform:
           - os_name: Linux-x86_64
@@ -58,12 +68,17 @@ jobs:
           GH_SHA: ${{ github.sha }}
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
         run: |
           $shortSha = $env:GH_SHA.Substring(0, 8)
           $baselineTag = ""
-          if ($env:GH_REF_TYPE -eq "tag" -and $env:GH_REF_NAME -match '^v\d') {
-            $appVersion = $env:GH_REF_NAME.TrimStart('v')
-            $updateTag = $env:GH_REF_NAME
+          $releaseTag = $env:RELEASE_TAG_INPUT
+          if (-not $releaseTag -and $env:GH_REF_TYPE -eq "tag" -and $env:GH_REF_NAME -match '^v\d') {
+            $releaseTag = $env:GH_REF_NAME
+          }
+          if ($releaseTag -and $releaseTag -match '^v\d') {
+            $appVersion = $releaseTag.TrimStart('v')
+            $updateTag = $releaseTag
           } else {
             $appVersion = "0.1.0-dev+$shortSha"
             $updateTag = "dev-$shortSha"
@@ -141,3 +156,27 @@ jobs:
           path: |
             target/${{ matrix.platform.target }}/release/IntegrityLauncher.exe
             target/${{ matrix.platform.target }}/release/integrity_launcher.exe
+
+      - name: Prepare release assets (Windows)
+        if: contains(matrix.platform.os, 'windows') && (github.event_name == 'release' || github.ref_type == 'tag' || inputs.release_tag != '')
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          TARGET_TRIPLE: ${{ matrix.platform.target }}
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "package\windows\Integrity-Setup.exe" "release-assets\Integrity-Setup.exe" -Force
+          Copy-Item "target\$env:TARGET_TRIPLE\release\integrity_launcher.exe" "release-assets\IntegrityLauncher-Portable.exe" -Force
+          Copy-Item "target\$env:TARGET_TRIPLE\release\IntegrityLauncher.exe" "release-assets\IntegrityLauncher-Updater.exe" -Force
+
+      - name: Upload release assets (Windows)
+        if: contains(matrix.platform.os, 'windows') && (github.event_name == 'release' || github.ref_type == 'tag' || inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: |
+            release-assets/Integrity-Setup.exe
+            release-assets/IntegrityLauncher-Portable.exe
+            release-assets/IntegrityLauncher-Updater.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
