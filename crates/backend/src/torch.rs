@@ -28,36 +28,36 @@ struct GithubAsset {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
-struct TorchInstallState {
+struct IntegrityClientInstallState {
     tag: String,
     binary: String,
 }
 
 impl BackendState {
-    pub async fn launch_torch_instance(
+    pub async fn launch_integrity_client_instance(
         self: &Arc<Self>,
         id: InstanceID,
         tracker: &ProgressTracker,
     ) -> anyhow::Result<()> {
-        let torch_dir = self.directories.root_launcher_dir.join("torch-client");
-        std::fs::create_dir_all(&torch_dir)?;
+        let client_dir = self.directories.root_launcher_dir.join("integrity-client");
+        std::fs::create_dir_all(&client_dir)?;
 
         let release: GithubRelease = self
             .redirecting_http_client
-            .get("https://api.github.com/repos/torch-client/torch-client/releases/latest")
+            .get("https://api.github.com/repos/kevanrafa/Integrity-client/releases/latest")
             .header("User-Agent", "IntegrityLauncher")
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
-            .context("Failed to check Torch Client updates")?
+            .context("Failed to check Integrity Client updates")?
             .error_for_status()
-            .context("Torch Client update check returned an error")?
+            .context("Integrity Client update check returned an error")?
             .json()
             .await
-            .context("Failed to parse Torch Client release info")?;
+            .context("Failed to parse Integrity Client release info")?;
 
-        let state_path = torch_dir.join("installed.json");
-        let installed: TorchInstallState = std::fs::read(&state_path)
+        let state_path = client_dir.join("installed.json");
+        let installed: IntegrityClientInstallState = std::fs::read(&state_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -65,19 +65,19 @@ impl BackendState {
         let installed_binary = if installed.tag.is_empty() {
             None
         } else {
-            let path = torch_dir.join(&installed.binary);
+            let path = client_dir.join(&installed.binary);
             if path.is_file() { Some(path) } else { None }
         };
 
         let binary_path = if installed.tag == release.tag_name {
             if let Some(path) = installed_binary {
-                self.send.send_info(format!("Torch Client {} is up to date", release.tag_name));
+                self.send.send_info(format!("Integrity Client {} is up to date", release.tag_name));
                 path
             } else {
-                self.download_torch_release(&torch_dir, &release, tracker).await?
+                self.download_integrity_release(&client_dir, &release, tracker).await?
             }
         } else {
-            self.download_torch_release(&torch_dir, &release, tracker).await?
+            self.download_integrity_release(&client_dir, &release, tracker).await?
         };
 
         #[cfg(unix)]
@@ -90,20 +90,20 @@ impl BackendState {
             }
         }
 
-        tracker.set_title("Starting Torch Client".into());
+        tracker.set_title("Starting Integrity Client".into());
         tracker.set_count(0);
         tracker.set_total(0);
         tracker.notify();
 
         let mut cmd = PandoraCommand::new(binary_path.clone());
-        cmd.current_dir(binary_path.parent().unwrap_or(&torch_dir));
+        cmd.current_dir(binary_path.parent().unwrap_or(&client_dir));
         cmd.stdin(PandoraStdioWriteMode::Null);
         cmd.stdout(PandoraStdioReadMode::Null);
         cmd.stderr(PandoraStdioReadMode::Null);
         let child = cmd
             .spawn()
             .await
-            .with_context(|| format!("Failed to start Torch Client at {}", binary_path.display()))?;
+            .with_context(|| format!("Failed to start Integrity Client at {}", binary_path.display()))?;
 
         if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
             instance.processes.push(child.process);
@@ -111,20 +111,20 @@ impl BackendState {
             self.quit_coordinator.set_can_quit(false);
         }
 
-        self.send.send_success("Torch Client launched");
+        self.send.send_success("Integrity Client launched");
         Ok(())
     }
 
-    async fn download_torch_release(
+    async fn download_integrity_release(
         &self,
-        torch_dir: &Path,
+        client_dir: &Path,
         release: &GithubRelease,
         tracker: &ProgressTracker,
     ) -> anyhow::Result<PathBuf> {
-        let asset = select_torch_asset(&release.assets)
-            .context("No compatible Torch Client release asset found for this platform")?;
+        let asset = select_integrity_asset(&release.assets)
+            .context("No compatible Integrity Client release asset found for this platform")?;
 
-        self.send.send_info(format!("Downloading Torch Client {}...", release.tag_name));
+        self.send.send_info(format!("Downloading Integrity Client {}...", release.tag_name));
 
         let response = self
             .redirecting_http_client
@@ -132,11 +132,11 @@ impl BackendState {
             .header("User-Agent", "IntegrityLauncher")
             .send()
             .await
-            .context("Failed to download Torch Client")?
+            .context("Failed to download Integrity Client")?
             .error_for_status()
-            .context("Torch Client download returned an error")?;
+            .context("Integrity Client download returned an error")?;
 
-        let version_dir = torch_dir.join(&release.tag_name);
+        let version_dir = client_dir.join(&release.tag_name);
         std::fs::create_dir_all(&version_dir)?;
 
         let out_name = sanitize_asset_name(&asset.name);
@@ -145,7 +145,7 @@ impl BackendState {
             .content_length()
             .and_then(|size| usize::try_from(size).ok())
             .unwrap_or(asset.size);
-        tracker.set_title(format!("Downloading Torch Client {}", release.tag_name).into());
+        tracker.set_title(format!("Downloading Integrity Client {}", release.tag_name).into());
         tracker.set_count(0);
         tracker.set_total(total_size);
         tracker.notify();
@@ -154,7 +154,7 @@ impl BackendState {
         let mut stream = response.bytes_stream();
         let mut downloaded_size = 0usize;
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("Failed to read Torch Client download")?;
+            let chunk = chunk.context("Failed to read Integrity Client download")?;
             output
                 .write_all(&chunk)
                 .with_context(|| format!("Failed to write {}", out_path.display()))?;
@@ -162,7 +162,7 @@ impl BackendState {
             tracker.add_count(chunk.len());
             tracker.set_title(
                 format!(
-                    "Downloading Torch Client {} ({} / {})",
+                    "Downloading Integrity Client {} ({} / {})",
                     release.tag_name,
                     format_size(downloaded_size),
                     format_size(total_size),
@@ -176,46 +176,46 @@ impl BackendState {
 
         let normalized_name = out_name.to_ascii_lowercase();
         let binary_path = if normalized_name.ends_with(".tar.gz") || normalized_name.ends_with(".tgz") {
-            tracker.set_title("Extracting Torch Client".into());
+            tracker.set_title("Extracting Integrity Client".into());
             tracker.set_count(0);
             tracker.set_total(0);
             tracker.notify();
             let gz = flate2::read::GzDecoder::new(File::open(&out_path)?);
             let mut archive = tar::Archive::new(gz);
             archive.unpack(&version_dir)?;
-            find_binary(&version_dir).context("Downloaded Torch Client archive did not contain a runnable binary")?
+            find_binary(&version_dir).context("Downloaded Integrity Client archive did not contain a runnable binary")?
         } else if normalized_name.ends_with(".zip") {
-            tracker.set_title("Extracting Torch Client".into());
+            tracker.set_title("Extracting Integrity Client".into());
             tracker.set_count(0);
             tracker.set_total(0);
             tracker.notify();
             extract_zip(&out_path, &version_dir)?;
             let _ = std::fs::remove_file(&out_path);
-            find_binary(&version_dir).context("Downloaded Torch Client zip did not contain a runnable binary")?
+            find_binary(&version_dir).context("Downloaded Integrity Client zip did not contain a runnable binary")?
         } else {
             out_path
         };
 
-        let rel = binary_path.strip_prefix(torch_dir).unwrap_or(&binary_path);
-        let state = TorchInstallState {
+        let rel = binary_path.strip_prefix(client_dir).unwrap_or(&binary_path);
+        let state = IntegrityClientInstallState {
             tag: release.tag_name.clone(),
             binary: rel.to_string_lossy().to_string(),
         };
-        std::fs::write(torch_dir.join("installed.json"), serde_json::to_vec_pretty(&state)?)?;
+        std::fs::write(client_dir.join("installed.json"), serde_json::to_vec_pretty(&state)?)?;
 
-        self.send.send_success(format!("Torch Client {} ready", release.tag_name));
+        self.send.send_success(format!("Integrity Client {} ready", release.tag_name));
         Ok(binary_path)
     }
 }
 
 fn extract_zip(zip_path: &Path, destination: &Path) -> anyhow::Result<()> {
     let archive_file =
-        File::open(zip_path).with_context(|| format!("Failed to open Torch Client archive {}", zip_path.display()))?;
-    let archive = archive_file.read_zip().context("Failed to read Torch Client zip archive")?;
+        File::open(zip_path).with_context(|| format!("Failed to open Integrity Client archive {}", zip_path.display()))?;
+    let archive = archive_file.read_zip().context("Failed to read Integrity Client zip archive")?;
 
     for entry in archive.entries() {
         let Some(path) = SafePath::new(&entry.name) else {
-            log::warn!("Skipping unsafe path in Torch Client zip: {}", entry.name);
+            log::warn!("Skipping unsafe path in Integrity Client zip: {}", entry.name);
             continue;
         };
         let output_path = path.to_path(destination);
@@ -236,7 +236,7 @@ fn extract_zip(zip_path: &Path, destination: &Path) -> anyhow::Result<()> {
                     .with_context(|| format!("Failed to extract {}", output_path.display()))?;
             },
             rc_zip_sync::rc_zip::EntryKind::Symlink => {
-                log::warn!("Skipping symlink in Torch Client zip: {}", entry.name);
+                log::warn!("Skipping symlink in Integrity Client zip: {}", entry.name);
             },
         }
     }
@@ -245,7 +245,7 @@ fn extract_zip(zip_path: &Path, destination: &Path) -> anyhow::Result<()> {
 }
 
 fn sanitize_asset_name(name: &str) -> String {
-    Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("torch-client").to_string()
+    Path::new(name).file_name().and_then(|s| s.to_str()).unwrap_or("integrity-client").to_string()
 }
 
 fn format_size(bytes: usize) -> String {
@@ -261,7 +261,7 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
-fn select_torch_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+fn select_integrity_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
 
@@ -306,7 +306,9 @@ fn select_torch_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
         if name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".zip") {
             score += 1;
         }
-        if name.contains("torch") {
+        if name.contains("integrity") {
+            score += 2;
+        } else if name.contains("torch") {
             score += 1;
         }
 
@@ -332,7 +334,7 @@ fn find_binary(dest: &Path) -> Option<PathBuf> {
                 continue;
             }
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            if !name.contains("torch") {
+            if !name.contains("integrity") && !name.contains("torch") {
                 continue;
             }
             if name.ends_with(".so") || name.ends_with(".dll") || name.ends_with(".dylib") || name.ends_with(".pdb") {
@@ -345,7 +347,8 @@ fn find_binary(dest: &Path) -> Option<PathBuf> {
     candidates.sort_by_key(|p| {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
         let mut score = 0i32;
-        if name == "torch-client" || name == "torchclient" || name == "torch" {
+        if name == "integrity-client" || name == "integrity_client" || name == "integrityclient"
+            || name == "torch-client" || name == "torchclient" || name == "torch" {
             score -= 10;
         }
         if name.contains('.') && !name.ends_with(".appimage") {

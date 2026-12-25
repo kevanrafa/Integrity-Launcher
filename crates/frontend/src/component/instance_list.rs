@@ -76,7 +76,7 @@ impl InstanceList {
         let item = &self.items[index];
         let is_torch = item.configuration.client_type == schema::instance::InstanceClientType::Torch;
         let subtitle = if is_torch {
-            "Torch Client (Rust) • Integrity Launcher is not affiliated with Torch Client".to_string()
+            "Integrity Client (Rust) • Fork of Torch Client".to_string()
         } else {
             format!(
                 "{} {}",

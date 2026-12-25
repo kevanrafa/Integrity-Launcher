@@ -1941,12 +1941,12 @@ impl BackendState {
         }
 
         if configuration.client_type == schema::instance::InstanceClientType::Torch {
-            let tracker = ProgressTracker::new(Arc::from("Launching Torch Client"), self.send.clone());
+            let tracker = ProgressTracker::new(Arc::from("Launching Integrity Client"), self.send.clone());
             modal_action.trackers.push(tracker.clone());
-            let result = self.launch_torch_instance(id, &tracker).await;
+            let result = self.launch_integrity_client_instance(id, &tracker).await;
             let is_err = result.is_err();
             if let Err(err) = result {
-                log::error!("Failed to launch Torch Client: {:?}", err);
+                log::error!("Failed to launch Integrity Client: {:?}", err);
                 modal_action.set_error_message(format!("{}", err).into());
             }
             tracker.set_finished(ProgressTrackerFinishType::from_err(is_err));

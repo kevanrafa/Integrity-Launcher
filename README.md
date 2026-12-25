@@ -86,4 +86,4 @@ Unlikely. This is a fork of Pandora Launcher, maintaining similar principles:
 
 ## Notice
 
-Integrity Launcher is not affiliated with Torch Client.
+Integrity Launcher uses Integrity Client (a fork of Torch Client) for the Rust-based Minecraft client option.

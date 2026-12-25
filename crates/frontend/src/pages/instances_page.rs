@@ -63,7 +63,7 @@ impl Page for InstancesPage {
         let create_torch = Button::new("create_torch_instance")
             .info()
             .icon(PandoraIcon::Plus)
-            .label("Add Torch Client")
+            .label("Add Integrity Client")
             .on_click(cx.listener(|this, _, _window, cx| {
                 let names: std::collections::HashSet<String> = this
                     .instances
@@ -72,10 +72,10 @@ impl Page for InstancesPage {
                     .iter()
                     .map(|(_, v)| v.read(cx).name.to_string())
                     .collect();
-                let mut name = "Torch Client".to_string();
+                let mut name = "Integrity Client".to_string();
                 if names.contains(&name) {
                     for i in 2..100 {
-                        let candidate = format!("Torch Client ({})", i);
+                        let candidate = format!("Integrity Client ({})", i);
                         if !names.contains(&candidate) {
                             name = candidate;
                             break;
@@ -95,7 +95,7 @@ impl Page for InstancesPage {
             .gap_3()
             .child(create_instance)
             .child(create_torch)
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Integrity Launcher is not affiliated with Torch Client"))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Integrity Client is a fork of Torch Client."))
             .child(select_view)
     }
 
